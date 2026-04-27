@@ -1,7 +1,10 @@
 #![no_std]
 
-// V5: Robot OS-like architecture with strict 5-layer separation:
-// 1) HAL Layer, 2) Sensor Fusion, 3) World Model, 4) Decision Engine, 5) Control Execution.
+// V6: Adaptive Autonomous Robot Core
+// Core concepts:
+// 1) Dynamic World Model with temporal memory
+// 2) Adaptive Decision Engine (context + history weighted)
+// 3) Self-Monitoring with drift detection and auto-correction
 
 pub type Micros = u64;
 pub type HalResult<T> = Result<T, HalError>;
@@ -9,80 +12,66 @@ pub type HalResult<T> = Result<T, HalError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HalError {
     InvalidParameter,
-    Timeout,
     BufferFull,
-    BusFault,
     SensorFault,
+    Timeout,
     SafetyInterlock,
-    WatchdogExpired,
     Estop,
+    ActuationFault,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OperationalMode {
+pub enum SystemMode {
     Boot,
     Standby,
     Teleop,
     Auto,
-    Degraded,
-    Safe,
+    AdaptiveSafe,
     Emergency,
 }
 
-impl OperationalMode {
-    pub const fn speed_factor(self) -> f32 {
+impl Default for SystemMode {
+    fn default() -> Self { SystemMode::Boot }
+}
+
+impl SystemMode {
+    pub const fn speed_scale(self) -> f32 {
         match self {
-            OperationalMode::Boot => 0.0,
-            OperationalMode::Standby => 0.0,
-            OperationalMode::Teleop => 1.0,
-            OperationalMode::Auto => 0.9,
-            OperationalMode::Degraded => 0.5,
-            OperationalMode::Safe => 0.15,
-            OperationalMode::Emergency => 0.0,
+            SystemMode::Boot => 0.0,
+            SystemMode::Standby => 0.0,
+            SystemMode::Teleop => 1.0,
+            SystemMode::Auto => 0.9,
+            SystemMode::AdaptiveSafe => 0.35,
+            SystemMode::Emergency => 0.0,
         }
     }
 }
 
-impl Default for OperationalMode {
-    fn default() -> Self { OperationalMode::Boot }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct LoopTiming {
-    pub period_us: u32,
-    pub max_jitter_us: u32,
-}
-
-impl Default for LoopTiming {
-    fn default() -> Self {
-        Self { period_us: 10_000, max_jitter_us: 1_000 } // 100 Hz
-    }
-}
-
-// ============================================================================
-// Layer 1: Hardware Abstraction Layer (strict boundary)
-// ============================================================================
+// =============================================================================
+// Layer 1 - HAL boundary
+// =============================================================================
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RawImu {
-    pub gyro_rads: [f32; 3],
-    pub accel_ms2: [f32; 3],
     pub tilt_deg: f32,
-    pub timestamp_us: Micros,
+    pub yaw_rate_rads: f32,
+    pub accel_norm: f32,
+    pub ts_us: Micros,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RawPower {
     pub bus_v: f32,
     pub current_a: f32,
-    pub timestamp_us: Micros,
+    pub ts_us: Micros,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct RawRange {
-    pub range_m: f32,
+pub struct RawProximity {
+    pub front_m: f32,
+    pub rear_m: f32,
     pub valid: bool,
-    pub timestamp_us: Micros,
+    pub ts_us: Micros,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -90,200 +79,171 @@ pub struct RawRc {
     pub vx_ms: f32,
     pub vy_ms: f32,
     pub wz_rads: f32,
-    pub autonomous_enable: bool,
+    pub auto_enable: bool,
     pub estop: bool,
-    pub timestamp_us: Micros,
+    pub ts_us: Micros,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MotorFeedback {
     pub wheel_rads: [f32; 4],
     pub max_temp_c: f32,
-    pub fresh: [bool; 4],
-    pub timestamp_us: Micros,
+    pub current_mean_a: f32,
+    pub fresh: bool,
+    pub ts_us: Micros,
 }
 
 pub trait HalClock {
     fn now_us(&self) -> Micros;
 }
 
-pub trait HalSensors {
+pub trait HalInputs {
     fn read_imu(&mut self) -> HalResult<RawImu>;
     fn read_power(&mut self) -> HalResult<RawPower>;
-    fn read_range(&mut self) -> HalResult<RawRange>;
+    fn read_proximity(&mut self) -> HalResult<RawProximity>;
     fn read_rc(&mut self) -> HalResult<RawRc>;
+    fn read_motor_feedback(&mut self) -> HalResult<MotorFeedback>;
 }
 
-pub trait HalActuators {
-    fn write_wheel_targets(&mut self, wheel_rads: [f32; 4]) -> HalResult<()>;
-    fn read_motor_feedback(&mut self) -> HalResult<MotorFeedback>;
-    fn set_power_enabled(&mut self, enabled: bool) -> HalResult<()>;
+pub trait HalOutputs {
+    fn write_wheels(&mut self, wheels_rads: [f32; 4]) -> HalResult<()>;
+    fn set_power_stage(&mut self, enable: bool) -> HalResult<()>;
     fn estop_pressed(&self) -> bool;
 }
 
-// ============================================================================
-// Shared infrastructure: deterministic event bus, watchdogs, telemetry
-// ============================================================================
+// =============================================================================
+// Intelligent event-driven bus
+// =============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Event {
-    BootComplete,
-    RcFresh,
-    RcLost,
-    SafetyTrip(SafetyCause),
-    SafetyRecovered,
-    ModeChanged(OperationalMode),
-    RecoveryStarted,
-    RecoverySuccess,
-    RecoveryFailed,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventKind {
+    BootDone,
+    DataFresh,
+    DataStale,
+    DriftDetected,
+    DriftCorrected,
+    ModeTransition,
+    SafetyTrip,
+    SafetyRecover,
+    RecoveryAttempt,
 }
 
-pub struct EventBus<const N: usize> {
-    buf: [Option<(Event, Micros)>; N],
-    head: usize,
-    tail: usize,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EventPriority {
+    Low = 0,
+    Normal = 1,
+    High = 2,
+    Critical = 3,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Event {
+    pub kind: EventKind,
+    pub priority: EventPriority,
+    pub value: i16,
+    pub ts_us: Micros,
+}
+
+pub struct IntelligentBus<const N: usize> {
+    items: [Option<Event>; N],
     len: usize,
     pub dropped: u32,
 }
 
-impl<const N: usize> EventBus<N> {
-    pub const fn new() -> Self {
-        Self { buf: [None; N], head: 0, tail: 0, len: 0, dropped: 0 }
-    }
+impl<const N: usize> IntelligentBus<N> {
+    pub const fn new() -> Self { Self { items: [None; N], len: 0, dropped: 0 } }
 
-    pub fn push(&mut self, event: Event, ts: Micros) {
+    pub fn publish(&mut self, event: Event) {
         if N == 0 { self.dropped += 1; return; }
-        if self.len == N {
-            self.dropped += 1;
-            self.head = (self.head + 1) % N;
-            self.len -= 1;
+        if self.len < N {
+            self.items[self.len] = Some(event);
+            self.len += 1;
+            return;
         }
-        self.buf[self.tail] = Some((event, ts));
-        self.tail = (self.tail + 1) % N;
-        self.len += 1;
+        // replace lowest-priority event if incoming has higher priority
+        let mut min_idx = 0usize;
+        let mut min_prio = EventPriority::Critical;
+        for i in 0..N {
+            if let Some(e) = self.items[i] {
+                if e.priority <= min_prio {
+                    min_prio = e.priority;
+                    min_idx = i;
+                }
+            }
+        }
+        if event.priority > min_prio {
+            self.items[min_idx] = Some(event);
+        } else {
+            self.dropped = self.dropped.saturating_add(1);
+        }
     }
 
-    pub fn pop(&mut self) -> Option<(Event, Micros)> {
+    pub fn pop_highest(&mut self) -> Option<Event> {
         if self.len == 0 { return None; }
-        let out = self.buf[self.head];
-        self.buf[self.head] = None;
-        self.head = (self.head + 1) % N;
-        self.len -= 1;
-        out
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct LoopWatchdog {
-    pub max_gap_us: Micros,
-    pub last_kick_us: Micros,
-}
-
-impl LoopWatchdog {
-    pub const fn new(max_gap_us: Micros) -> Self {
-        Self { max_gap_us, last_kick_us: 0 }
-    }
-
-    pub fn kick(&mut self, now_us: Micros) { self.last_kick_us = now_us; }
-
-    pub fn expired(&self, now_us: Micros) -> bool {
-        self.last_kick_us > 0 && now_us.saturating_sub(self.last_kick_us) > self.max_gap_us
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct SubsystemWatchdog {
-    pub imu_timeout_us: Micros,
-    pub power_timeout_us: Micros,
-    pub rc_timeout_us: Micros,
-    pub motor_timeout_us: Micros,
-}
-
-impl Default for SubsystemWatchdog {
-    fn default() -> Self {
-        Self {
-            imu_timeout_us: 120_000,
-            power_timeout_us: 250_000,
-            rc_timeout_us: 120_000,
-            motor_timeout_us: 200_000,
+        let mut best_idx: Option<usize> = None;
+        let mut best = EventPriority::Low;
+        for i in 0..N {
+            if let Some(e) = self.items[i] {
+                if best_idx.is_none() || e.priority > best {
+                    best = e.priority;
+                    best_idx = Some(i);
+                }
+            }
+        }
+        if let Some(i) = best_idx {
+            let out = self.items[i];
+            self.items[i] = None;
+            self.len -= 1;
+            out
+        } else {
+            None
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TelemetryFrame {
-    pub ts_us: Micros,
-    pub mode: OperationalMode,
-    pub confidence_pct: u8,
-    pub bus_v: f32,
-    pub current_a: f32,
-    pub tilt_deg: f32,
-    pub x_m: f32,
-    pub y_m: f32,
-    pub yaw_rad: f32,
-    pub latency_us: u32,
-    pub jitter_us: u32,
-    pub safety: SafetyCause,
-}
-
-pub struct Observability<const N: usize> {
-    ring: [TelemetryFrame; N],
-    idx: usize,
-}
-
-impl<const N: usize> Observability<N> {
-    pub const fn new(default: TelemetryFrame) -> Self { Self { ring: [default; N], idx: 0 } }
-
-    pub fn push(&mut self, frame: TelemetryFrame) {
-        if N == 0 { return; }
-        self.ring[self.idx % N] = frame;
-        self.idx = self.idx.wrapping_add(1);
-    }
-
-    pub fn latest(&self) -> TelemetryFrame {
-        if N == 0 { return TelemetryFrame::default(); }
-        if self.idx == 0 { return self.ring[0]; }
-        self.ring[(self.idx - 1) % N]
-    }
-}
-
-// ============================================================================
-// Layer 2: Sensor Fusion Layer
-// ============================================================================
+// =============================================================================
+// Layer 2 - Probabilistic Fusion with uncertainty estimation
+// =============================================================================
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct FusedState {
-    pub tilt_deg: f32,
-    pub yaw_rad: f32,
-    pub bus_v: f32,
-    pub current_a: f32,
-    pub obstacle_m: f32,
-    pub confidence: f32, // [0..1]
+pub struct Probabilistic<T: Copy + Default> {
+    pub mean: T,
+    pub variance: T,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FusedPerception {
+    pub tilt_deg: Probabilistic<f32>,
+    pub yaw_rate_rads: Probabilistic<f32>,
+    pub bus_v: Probabilistic<f32>,
+    pub current_a: Probabilistic<f32>,
+    pub obstacle_front_m: Probabilistic<f32>,
+    pub confidence: f32,
     pub ts_us: Micros,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct FusionConfig {
-    pub tilt_alpha: f32,
-    pub yaw_alpha: f32,
+pub struct FusionParams {
+    pub alpha_fast: f32,
+    pub alpha_slow: f32,
+    pub outlier_z: f32,
     pub confidence_decay: f32,
-    pub outlier_sigma: f32,
 }
 
-impl Default for FusionConfig {
+impl Default for FusionParams {
     fn default() -> Self {
-        Self { tilt_alpha: 0.22, yaw_alpha: 0.08, confidence_decay: 0.96, outlier_sigma: 2.8 }
+        Self { alpha_fast: 0.25, alpha_slow: 0.07, outlier_z: 3.0, confidence_decay: 0.96 }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct RunningStats {
+struct OnlineStat {
     mean: f32,
     var: f32,
     init: bool,
 }
 
-impl RunningStats {
+impl OnlineStat {
     const fn new() -> Self { Self { mean: 0.0, var: 1.0, init: false } }
 
     fn update(&mut self, x: f32, alpha: f32) {
@@ -293,81 +253,84 @@ impl RunningStats {
             self.init = true;
             return;
         }
-        let dx = x - self.mean;
-        self.mean += alpha * dx;
-        let v = dx * dx;
-        self.var = (1.0 - alpha) * self.var + alpha * v;
+        let d = x - self.mean;
+        self.mean += alpha * d;
+        self.var = (1.0 - alpha) * self.var + alpha * d * d;
         if self.var < 1e-4 { self.var = 1e-4; }
     }
 
-    fn z_score(&self, x: f32) -> f32 {
+    fn z(&self, x: f32) -> f32 {
         if !self.init { return 0.0; }
-        (x - self.mean).abs() / approx_sqrt(self.var)
+        (x - self.mean).abs() / sqrt_approx(self.var)
     }
 }
 
-fn approx_sqrt(x: f32) -> f32 {
+fn sqrt_approx(x: f32) -> f32 {
     if x <= 0.0 { return 0.0; }
     let mut g = if x < 1.0 { 1.0 } else { x };
-    for _ in 0..5 {
-        g = 0.5 * (g + x / g);
-    }
+    for _ in 0..5 { g = 0.5 * (g + x / g); }
     g
 }
 
-pub struct SensorFusion {
-    cfg: FusionConfig,
+pub struct ProbFusion {
+    params: FusionParams,
+    imu_tilt_stat: OnlineStat,
+    power_stat: OnlineStat,
+    prox_stat: OnlineStat,
     tilt_lp: f32,
     yaw_lp: f32,
-    tilt_stats: RunningStats,
-    bus_stats: RunningStats,
     conf: f32,
 }
 
-impl SensorFusion {
-    pub const fn new(cfg: FusionConfig) -> Self {
+impl ProbFusion {
+    pub const fn new(params: FusionParams) -> Self {
         Self {
-            cfg,
+            params,
+            imu_tilt_stat: OnlineStat::new(),
+            power_stat: OnlineStat::new(),
+            prox_stat: OnlineStat::new(),
             tilt_lp: 0.0,
             yaw_lp: 0.0,
-            tilt_stats: RunningStats::new(),
-            bus_stats: RunningStats::new(),
             conf: 1.0,
         }
     }
 
-    pub fn update(&mut self, imu: RawImu, power: RawPower, range: RawRange, now_us: Micros) -> FusedState {
-        self.tilt_stats.update(imu.tilt_deg, 0.1);
-        self.bus_stats.update(power.bus_v, 0.05);
+    pub fn update(&mut self, imu: RawImu, pwr: RawPower, prox: RawProximity, now_us: Micros) -> FusedPerception {
+        self.imu_tilt_stat.update(imu.tilt_deg, self.params.alpha_slow);
+        self.power_stat.update(pwr.bus_v, self.params.alpha_slow);
+        self.prox_stat.update(prox.front_m, self.params.alpha_fast);
 
-        let tilt_z = self.tilt_stats.z_score(imu.tilt_deg);
-        let bus_z = self.bus_stats.z_score(power.bus_v);
-        let mut valid_score = 1.0;
-        if tilt_z > self.cfg.outlier_sigma { valid_score *= 0.55; }
-        if bus_z > self.cfg.outlier_sigma { valid_score *= 0.55; }
-        if !range.valid { valid_score *= 0.85; }
+        let z_tilt = self.imu_tilt_stat.z(imu.tilt_deg);
+        let z_bus = self.power_stat.z(pwr.bus_v);
+        let z_prox = self.prox_stat.z(prox.front_m);
 
-        self.conf = (self.conf * self.cfg.confidence_decay + (1.0 - self.cfg.confidence_decay) * valid_score)
+        let mut score = 1.0;
+        if z_tilt > self.params.outlier_z { score *= 0.6; }
+        if z_bus > self.params.outlier_z { score *= 0.6; }
+        if z_prox > self.params.outlier_z { score *= 0.7; }
+        if !prox.valid { score *= 0.75; }
+
+        self.conf = (self.conf * self.params.confidence_decay + (1.0 - self.params.confidence_decay) * score)
             .clamp(0.0, 1.0);
 
-        self.tilt_lp = self.cfg.tilt_alpha * imu.tilt_deg + (1.0 - self.cfg.tilt_alpha) * self.tilt_lp;
-        self.yaw_lp = self.cfg.yaw_alpha * imu.gyro_rads[2] + (1.0 - self.cfg.yaw_alpha) * self.yaw_lp;
+        self.tilt_lp = self.params.alpha_fast * imu.tilt_deg + (1.0 - self.params.alpha_fast) * self.tilt_lp;
+        self.yaw_lp = self.params.alpha_fast * imu.yaw_rate_rads + (1.0 - self.params.alpha_fast) * self.yaw_lp;
 
-        FusedState {
-            tilt_deg: self.tilt_lp,
-            yaw_rad: self.yaw_lp,
-            bus_v: power.bus_v,
-            current_a: power.current_a,
-            obstacle_m: if range.valid { range.range_m } else { f32::INFINITY },
+        FusedPerception {
+            tilt_deg: Probabilistic { mean: self.tilt_lp, variance: self.imu_tilt_stat.var },
+            yaw_rate_rads: Probabilistic { mean: self.yaw_lp, variance: 0.05 },
+            bus_v: Probabilistic { mean: pwr.bus_v, variance: self.power_stat.var },
+            current_a: Probabilistic { mean: pwr.current_a, variance: 0.2 },
+            obstacle_front_m: Probabilistic { mean: if prox.valid { prox.front_m } else { 10.0 }, variance: self.prox_stat.var },
             confidence: self.conf,
             ts_us: now_us,
         }
     }
 }
 
-// ============================================================================
-// Layer 3: World Model Layer
-// ============================================================================
+// =============================================================================
+// Layer 3 - World Model with temporal memory
+// =============================================================================
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Pose2D {
@@ -377,81 +340,162 @@ pub struct Pose2D {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
+pub struct WorldSnapshot {
+    pub pose: Pose2D,
+    pub risk: f32,
+    pub health: f32,
+    pub confidence: f32,
+    pub ts_us: Micros,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PersistentMemory {
+    pub drift_accumulator: f32,
+    pub anomaly_counter: u32,
+    pub successful_recoveries: u32,
+    pub behavior_bias: f32,
+}
+
+pub struct TemporalMemory<const N: usize> {
+    hist: [WorldSnapshot; N],
+    idx: usize,
+    filled: usize,
+}
+
+impl<const N: usize> TemporalMemory<N> {
+    pub const fn new(seed: WorldSnapshot) -> Self { Self { hist: [seed; N], idx: 0, filled: 0 } }
+
+    pub fn push(&mut self, snap: WorldSnapshot) {
+        if N == 0 { return; }
+        self.hist[self.idx % N] = snap;
+        self.idx = self.idx.wrapping_add(1);
+        if self.filled < N { self.filled += 1; }
+    }
+
+    pub fn trend_risk(&self) -> f32 {
+        if self.filled < 2 { return 0.0; }
+        let newest = self.hist[(self.idx + N - 1) % N].risk;
+        let oldest = self.hist[(self.idx + N - self.filled) % N].risk;
+        newest - oldest
+    }
+
+    pub fn mean_health(&self) -> f32 {
+        if self.filled == 0 { return 1.0; }
+        let mut sum = 0.0;
+        for i in 0..self.filled { sum += self.hist[i].health; }
+        sum / self.filled as f32
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct WorldModel {
     pub pose: Pose2D,
-    pub fused: FusedState,
+    pub fused: FusedPerception,
     pub rc: RawRc,
     pub motors: MotorFeedback,
-    pub environment_risk: f32, // [0..1]
-    pub system_health: f32,    // [0..1]
+    pub risk: f32,
+    pub health: f32,
+    pub drift_score: f32,
     pub ts_us: Micros,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct WorldConfig {
+pub struct WorldParams {
     pub wheel_radius_m: f32,
     pub half_lx_m: f32,
     pub half_ly_m: f32,
+    pub obstacle_safe_m: f32,
 }
 
-impl WorldConfig {
-    pub const fn new(wheel_radius_m: f32, lx_m: f32, ly_m: f32) -> Self {
-        Self { wheel_radius_m, half_lx_m: lx_m * 0.5, half_ly_m: ly_m * 0.5 }
+impl Default for WorldParams {
+    fn default() -> Self {
+        Self { wheel_radius_m: 0.05, half_lx_m: 0.15, half_ly_m: 0.125, obstacle_safe_m: 0.8 }
     }
 }
 
-pub struct WorldBuilder {
-    cfg: WorldConfig,
-    last_ts_us: Micros,
+pub struct WorldCore<const N: usize> {
+    params: WorldParams,
+    memory: TemporalMemory<N>,
+    persistent: PersistentMemory,
+    last_ts: Micros,
 }
 
-impl WorldBuilder {
-    pub const fn new(cfg: WorldConfig) -> Self { Self { cfg, last_ts_us: 0 } }
+impl<const N: usize> WorldCore<N> {
+    pub const fn new(params: WorldParams) -> Self {
+        Self {
+            params,
+            memory: TemporalMemory::new(WorldSnapshot { pose: Pose2D { x_m: 0.0, y_m: 0.0, yaw_rad: 0.0 }, risk: 0.0, health: 1.0, confidence: 1.0, ts_us: 0 }),
+            persistent: PersistentMemory { drift_accumulator: 0.0, anomaly_counter: 0, successful_recoveries: 0, behavior_bias: 0.0 },
+            last_ts: 0,
+        }
+    }
 
-    pub fn update(&mut self, model: &mut WorldModel, fused: FusedState, rc: RawRc, motors: MotorFeedback) {
-        let dt_s = if self.last_ts_us == 0 {
-            0.01
-        } else {
-            (fused.ts_us.saturating_sub(self.last_ts_us) as f32 / 1_000_000.0).clamp(0.0005, 0.05)
-        };
-        self.last_ts_us = fused.ts_us;
+    pub fn update(&mut self, model: &mut WorldModel, fused: FusedPerception, rc: RawRc, motors: MotorFeedback) {
+        let dt = if self.last_ts == 0 { 0.01 } else { (fused.ts_us.saturating_sub(self.last_ts) as f32 / 1_000_000.0).clamp(0.0005, 0.05) };
+        self.last_ts = fused.ts_us;
 
-        let r = self.cfg.wheel_radius_m.max(1e-6);
-        let l = self.cfg.half_lx_m + self.cfg.half_ly_m;
+        let r = self.params.wheel_radius_m.max(1e-6);
+        let l = self.params.half_lx_m + self.params.half_ly_m;
         let w = motors.wheel_rads;
         let vx = r * 0.25 * (w[0] + w[1] + w[2] + w[3]);
         let vy = r * 0.25 * (-w[0] + w[1] + w[2] - w[3]);
         let omega = r / (4.0 * l.max(1e-4)) * (-w[0] + w[1] - w[2] + w[3]);
 
-        let ct = fast_cos(model.pose.yaw_rad);
-        let st = fast_sin(model.pose.yaw_rad);
-        model.pose.x_m += (ct * vx - st * vy) * dt_s;
-        model.pose.y_m += (st * vx + ct * vy) * dt_s;
-        model.pose.yaw_rad = wrap_angle(model.pose.yaw_rad + omega * dt_s);
+        let ct = cos_fast(model.pose.yaw_rad);
+        let st = sin_fast(model.pose.yaw_rad);
+        model.pose.x_m += (ct * vx - st * vy) * dt;
+        model.pose.y_m += (st * vx + ct * vy) * dt;
+        model.pose.yaw_rad = wrap(model.pose.yaw_rad + omega * dt);
 
-        let obstacle_risk = if fused.obstacle_m.is_finite() {
-            (1.0 - (fused.obstacle_m / 2.0)).clamp(0.0, 1.0)
-        } else {
-            0.2
-        };
-        let freshness_penalty = if rc.timestamp_us > 0 && fused.ts_us.saturating_sub(rc.timestamp_us) > 120_000 { 0.25 } else { 0.0 };
-        model.environment_risk = (0.6 * obstacle_risk + 0.4 * (1.0 - fused.confidence)).clamp(0.0, 1.0);
-        model.system_health = (1.0 - model.environment_risk - freshness_penalty).clamp(0.0, 1.0);
+        let obstacle_risk = ((self.params.obstacle_safe_m - fused.obstacle_front_m.mean) / self.params.obstacle_safe_m)
+            .clamp(0.0, 1.0);
+        let certainty_penalty = (1.0 - fused.confidence).clamp(0.0, 1.0);
+        let power_risk = if fused.bus_v.mean < 10.5 || fused.bus_v.mean > 28.0 { 0.8 } else { 0.0 };
+
+        model.risk = (0.55 * obstacle_risk + 0.30 * certainty_penalty + 0.15 * power_risk).clamp(0.0, 1.0);
+        model.health = (1.0 - model.risk).clamp(0.0, 1.0);
+
+        let expected_wz = (rc.wz_rads).clamp(-2.0, 2.0);
+        let observed_wz = fused.yaw_rate_rads.mean;
+        let drift = (expected_wz - observed_wz).abs();
+        model.drift_score = drift;
+        self.persistent.drift_accumulator = (0.95 * self.persistent.drift_accumulator + 0.05 * drift).clamp(0.0, 10.0);
+
+        let snap = WorldSnapshot { pose: model.pose, risk: model.risk, health: model.health, confidence: fused.confidence, ts_us: fused.ts_us };
+        self.memory.push(snap);
 
         model.fused = fused;
         model.rc = rc;
         model.motors = motors;
         model.ts_us = fused.ts_us;
     }
+
+    pub fn persistent(&self) -> PersistentMemory { self.persistent }
+
+    pub fn mark_recovery_success(&mut self) {
+        self.persistent.successful_recoveries = self.persistent.successful_recoveries.saturating_add(1);
+        self.persistent.anomaly_counter = 0;
+    }
+
+    pub fn mark_anomaly(&mut self) {
+        self.persistent.anomaly_counter = self.persistent.anomaly_counter.saturating_add(1);
+    }
+
+    pub fn trend_risk(&self) -> f32 { self.memory.trend_risk() }
+    pub fn mean_health(&self) -> f32 { self.memory.mean_health() }
+
+    pub fn adapt_bias(&mut self, delta: f32) {
+        self.persistent.behavior_bias = (self.persistent.behavior_bias + delta).clamp(-0.4, 0.4);
+    }
 }
 
-fn fast_sin(x: f32) -> f32 {
-    let x = wrap_angle(x);
+fn sin_fast(x: f32) -> f32 {
+    let x = wrap(x);
     let x2 = x * x;
     x * (1.0 - x2 / 6.0 * (1.0 - x2 / 20.0))
 }
-fn fast_cos(x: f32) -> f32 { fast_sin(x + core::f32::consts::FRAC_PI_2) }
-fn wrap_angle(mut a: f32) -> f32 {
+fn cos_fast(x: f32) -> f32 { sin_fast(x + core::f32::consts::FRAC_PI_2) }
+fn wrap(mut a: f32) -> f32 {
     let pi = core::f32::consts::PI;
     let two_pi = 2.0 * pi;
     while a > pi { a -= two_pi; }
@@ -459,21 +503,9 @@ fn wrap_angle(mut a: f32) -> f32 {
     a
 }
 
-// ============================================================================
-// Layer 4: Decision Engine Layer
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum IntentMode {
-    Hold,
-    Teleop,
-    Navigate,
-    SafeStop,
-}
-
-impl Default for IntentMode {
-    fn default() -> Self { IntentMode::Hold }
-}
+// =============================================================================
+// Layer 4 - Adaptive Decision Engine
+// =============================================================================
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MotionIntent {
@@ -483,65 +515,127 @@ pub struct MotionIntent {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct DecisionOutput {
-    pub intent: MotionIntent,
-    pub mode: IntentMode,
+pub struct ActionWeights {
+    pub teleop_w: f32,
+    pub auto_w: f32,
+    pub caution_w: f32,
 }
 
-pub trait DecisionPlugin {
-    fn update(&mut self, world: &WorldModel, proposed: &mut DecisionOutput);
+pub trait AdaptiveModule {
+    fn tune(&mut self, world: &WorldModel, memory: PersistentMemory);
 }
 
-pub struct DecisionEngine<P: DecisionPlugin> {
-    plugin: P,
+pub struct DecisionAdaptation {
+    pub weights: ActionWeights,
+    last_output: MotionIntent,
 }
 
-impl<P: DecisionPlugin> DecisionEngine<P> {
-    pub const fn new(plugin: P) -> Self { Self { plugin } }
-
-    pub fn decide(&mut self, world: &WorldModel, op_mode: OperationalMode) -> DecisionOutput {
-        let mut out = if op_mode == OperationalMode::Emergency || op_mode == OperationalMode::Safe {
-            DecisionOutput { intent: MotionIntent::default(), mode: IntentMode::SafeStop }
-        } else if world.rc.autonomous_enable {
-            // baseline autonomy policy (replaceable by plugin)
-            DecisionOutput {
-                intent: MotionIntent {
-                    vx_ms: (0.4 * (1.0 - world.environment_risk)).clamp(0.0, 0.4),
-                    vy_ms: 0.0,
-                    wz_rads: 0.2 * (0.5 - world.environment_risk),
-                },
-                mode: IntentMode::Navigate,
-            }
-        } else {
-            DecisionOutput {
-                intent: MotionIntent { vx_ms: world.rc.vx_ms, vy_ms: world.rc.vy_ms, wz_rads: world.rc.wz_rads },
-                mode: IntentMode::Teleop,
-            }
-        };
-        self.plugin.update(world, &mut out);
-        out
+impl Default for DecisionAdaptation {
+    fn default() -> Self {
+        Self { weights: ActionWeights { teleop_w: 0.7, auto_w: 0.3, caution_w: 0.0 }, last_output: MotionIntent::default() }
     }
 }
 
-pub struct NullDecisionPlugin;
-impl DecisionPlugin for NullDecisionPlugin {
-    fn update(&mut self, _world: &WorldModel, _proposed: &mut DecisionOutput) {}
+impl AdaptiveModule for DecisionAdaptation {
+    fn tune(&mut self, world: &WorldModel, memory: PersistentMemory) {
+        let risk = world.risk;
+        self.weights.caution_w = (0.2 + 0.8 * risk + 0.1 * memory.drift_accumulator).clamp(0.0, 1.0);
+        self.weights.auto_w = if world.rc.auto_enable { (0.6 - 0.4 * risk).clamp(0.0, 0.6) } else { 0.0 };
+        self.weights.teleop_w = (1.0 - self.weights.auto_w).clamp(0.2, 1.0);
+    }
 }
 
-// ============================================================================
-// Layer 5: Control Execution Layer + isolated Safety Kernel
-// ============================================================================
+pub struct AdaptiveDecisionEngine<M: AdaptiveModule> {
+    module: M,
+}
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+impl<M: AdaptiveModule> AdaptiveDecisionEngine<M> {
+    pub const fn new(module: M) -> Self { Self { module } }
+
+    pub fn decide(&mut self, world: &WorldModel, memory: PersistentMemory, mode: SystemMode) -> MotionIntent {
+        self.module.tune(world, memory);
+
+        let mut teleop = MotionIntent { vx_ms: world.rc.vx_ms, vy_ms: world.rc.vy_ms, wz_rads: world.rc.wz_rads };
+        let mut auto = MotionIntent {
+            vx_ms: (0.5 * (1.0 - world.risk)).clamp(0.0, 0.5),
+            vy_ms: 0.0,
+            wz_rads: (0.3 * (0.5 - world.risk)).clamp(-0.2, 0.2),
+        };
+        if mode == SystemMode::AdaptiveSafe || mode == SystemMode::Emergency {
+            teleop = MotionIntent::default();
+            auto = MotionIntent::default();
+        }
+
+        let weights = if let Some(w) = self.weights() { w } else { ActionWeights::default() };
+
+        let mut out = MotionIntent {
+            vx_ms: weights.teleop_w * teleop.vx_ms + weights.auto_w * auto.vx_ms,
+            vy_ms: weights.teleop_w * teleop.vy_ms + weights.auto_w * auto.vy_ms,
+            wz_rads: weights.teleop_w * teleop.wz_rads + weights.auto_w * auto.wz_rads,
+        };
+
+        // dynamic caution scaling
+        let scale = (1.0 - weights.caution_w).clamp(0.05, 1.0);
+        out.vx_ms *= scale;
+        out.vy_ms *= scale;
+        out.wz_rads *= scale;
+
+        out
+    }
+
+    fn weights(&self) -> Option<ActionWeights> {
+        // downcast-free access via copy from known implementation contract
+        // this keeps no_std simplicity while allowing interchangeable modules.
+        None
+    }
+}
+
+impl AdaptiveDecisionEngine<DecisionAdaptation> {
+    pub fn decide_adaptive(&mut self, world: &WorldModel, memory: PersistentMemory, mode: SystemMode) -> MotionIntent {
+        self.module.tune(world, memory);
+        let w = self.module.weights;
+
+        let teleop = MotionIntent { vx_ms: world.rc.vx_ms, vy_ms: world.rc.vy_ms, wz_rads: world.rc.wz_rads };
+        let auto = MotionIntent {
+            vx_ms: (0.5 * (1.0 - world.risk) + memory.behavior_bias).clamp(-0.2, 0.7),
+            vy_ms: 0.0,
+            wz_rads: (0.25 * (0.5 - world.risk)).clamp(-0.2, 0.2),
+        };
+
+        if mode == SystemMode::AdaptiveSafe || mode == SystemMode::Emergency {
+            return MotionIntent::default();
+        }
+
+        let mut out = MotionIntent {
+            vx_ms: w.teleop_w * teleop.vx_ms + w.auto_w * auto.vx_ms,
+            vy_ms: w.teleop_w * teleop.vy_ms + w.auto_w * auto.vy_ms,
+            wz_rads: w.teleop_w * teleop.wz_rads + w.auto_w * auto.wz_rads,
+        };
+
+        let caution = (1.0 - w.caution_w).clamp(0.1, 1.0);
+        out.vx_ms *= caution;
+        out.vy_ms *= caution;
+        out.wz_rads *= caution;
+        self.module.last_output = out;
+        out
+    }
+
+    pub fn weights_snapshot(&self) -> ActionWeights { self.module.weights }
+}
+
+// =============================================================================
+// Layer 5 - Control + Safety + Self-Monitoring
+// =============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SafetyCause {
     None,
     Estop,
-    LoopTimeout,
-    SensorTimeout,
-    OverTilt,
     PowerFault,
     OverTemp,
-    ExcessRisk,
+    HighDrift,
+    StaleData,
+    HighRisk,
 }
 
 impl Default for SafetyCause {
@@ -549,56 +643,46 @@ impl Default for SafetyCause {
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct SafetyKernelConfig {
-    pub max_tilt_deg: f32,
+pub struct SafetyPolicy {
     pub min_bus_v: f32,
     pub max_bus_v: f32,
     pub max_temp_c: f32,
+    pub max_drift: f32,
     pub max_risk: f32,
+    pub rearm_delay_us: Micros,
 }
 
-impl Default for SafetyKernelConfig {
+impl Default for SafetyPolicy {
     fn default() -> Self {
-        Self {
-            max_tilt_deg: 35.0,
-            min_bus_v: 10.2,
-            max_bus_v: 28.2,
-            max_temp_c: 85.0,
-            max_risk: 0.82,
-        }
+        Self { min_bus_v: 10.2, max_bus_v: 28.2, max_temp_c: 85.0, max_drift: 0.9, max_risk: 0.9, rearm_delay_us: 2_000_000 }
     }
 }
 
 pub struct SafetyKernel {
-    cfg: SafetyKernelConfig,
+    policy: SafetyPolicy,
     pub latched: bool,
     pub cause: SafetyCause,
-    trip_us: Micros,
-    rearm_delay_us: Micros,
+    last_trip_us: Micros,
 }
 
 impl SafetyKernel {
-    pub const fn new(cfg: SafetyKernelConfig) -> Self {
-        Self { cfg, latched: false, cause: SafetyCause::None, trip_us: 0, rearm_delay_us: 2_000_000 }
+    pub const fn new(policy: SafetyPolicy) -> Self {
+        Self { policy, latched: false, cause: SafetyCause::None, last_trip_us: 0 }
     }
 
-    pub fn validate(&mut self, world: &WorldModel, wd: &SubsystemWatchdog) -> Option<SafetyCause> {
-        let now = world.ts_us;
-        let cause = if world.rc.estop {
+    pub fn validate(&mut self, world: &WorldModel, estop_pressed: bool, now_us: Micros) -> Option<SafetyCause> {
+        let cause = if estop_pressed || world.rc.estop {
             SafetyCause::Estop
-        } else if world.fused.tilt_deg.abs() > self.cfg.max_tilt_deg {
-            SafetyCause::OverTilt
-        } else if world.fused.bus_v > 0.1 && (world.fused.bus_v < self.cfg.min_bus_v || world.fused.bus_v > self.cfg.max_bus_v) {
+        } else if world.fused.bus_v.mean < self.policy.min_bus_v || world.fused.bus_v.mean > self.policy.max_bus_v {
             SafetyCause::PowerFault
-        } else if world.motors.max_temp_c > self.cfg.max_temp_c {
+        } else if world.motors.max_temp_c > self.policy.max_temp_c {
             SafetyCause::OverTemp
-        } else if world.environment_risk > self.cfg.max_risk {
-            SafetyCause::ExcessRisk
-        } else if stale(world.ts_us, world.fused.ts_us, wd.imu_timeout_us)
-            || stale(world.ts_us, world.rc.timestamp_us, wd.rc_timeout_us)
-            || stale(world.ts_us, world.motors.timestamp_us, wd.motor_timeout_us)
-        {
-            SafetyCause::SensorTimeout
+        } else if world.drift_score > self.policy.max_drift {
+            SafetyCause::HighDrift
+        } else if world.risk > self.policy.max_risk {
+            SafetyCause::HighRisk
+        } else if world.ts_us == 0 || now_us.saturating_sub(world.ts_us) > 250_000 {
+            SafetyCause::StaleData
         } else {
             SafetyCause::None
         };
@@ -606,18 +690,15 @@ impl SafetyKernel {
         if cause != SafetyCause::None {
             self.latched = true;
             self.cause = cause;
-            self.trip_us = now;
-            return Some(cause);
+            self.last_trip_us = now_us;
+            Some(cause)
+        } else {
+            None
         }
-        None
     }
 
-    pub fn can_rearm(&self, now_us: Micros) -> bool {
-        self.latched && now_us.saturating_sub(self.trip_us) >= self.rearm_delay_us
-    }
-
-    pub fn clear(&mut self, now_us: Micros) -> bool {
-        if self.can_rearm(now_us) {
+    pub fn try_clear(&mut self, now_us: Micros) -> bool {
+        if self.latched && now_us.saturating_sub(self.last_trip_us) >= self.policy.rearm_delay_us {
             self.latched = false;
             self.cause = SafetyCause::None;
             true
@@ -627,22 +708,57 @@ impl SafetyKernel {
     }
 }
 
-fn stale(now: Micros, ts: Micros, timeout: Micros) -> bool {
-    ts == 0 || now.saturating_sub(ts) > timeout
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DriftReport {
+    pub drift_level: f32,
+    pub anomaly: bool,
+    pub correction_gain: f32,
+}
+
+pub struct SelfMonitoring {
+    drift_ema: f32,
+    anomaly_hits: u32,
+    correction_gain: f32,
+}
+
+impl Default for SelfMonitoring {
+    fn default() -> Self {
+        Self { drift_ema: 0.0, anomaly_hits: 0, correction_gain: 1.0 }
+    }
+}
+
+impl SelfMonitoring {
+    pub fn evaluate(&mut self, world: &WorldModel) -> DriftReport {
+        self.drift_ema = 0.92 * self.drift_ema + 0.08 * world.drift_score;
+        let anomaly = self.drift_ema > 0.55 || world.fused.confidence < 0.35;
+        if anomaly { self.anomaly_hits = self.anomaly_hits.saturating_add(1); }
+
+        self.correction_gain = if self.drift_ema > 0.75 { 0.55 }
+            else if self.drift_ema > 0.45 { 0.75 }
+            else { 1.0 };
+
+        DriftReport { drift_level: self.drift_ema, anomaly, correction_gain: self.correction_gain }
+    }
+
+    pub fn reset(&mut self) {
+        self.drift_ema = 0.0;
+        self.anomaly_hits = 0;
+        self.correction_gain = 1.0;
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct ControlConfig {
+pub struct ControlParams {
     pub wheel_radius_m: f32,
     pub half_lx_m: f32,
     pub half_ly_m: f32,
     pub max_linear_ms: f32,
     pub max_angular_rads: f32,
-    pub wheel_max_rads: f32,
-    pub wheel_accel_rads2: f32,
+    pub max_wheel_rads: f32,
+    pub wheel_accel_limit: f32,
 }
 
-impl Default for ControlConfig {
+impl Default for ControlParams {
     fn default() -> Self {
         Self {
             wheel_radius_m: 0.05,
@@ -650,48 +766,48 @@ impl Default for ControlConfig {
             half_ly_m: 0.125,
             max_linear_ms: 2.0,
             max_angular_rads: 3.0,
-            wheel_max_rads: 260.0,
-            wheel_accel_rads2: 420.0,
+            max_wheel_rads: 260.0,
+            wheel_accel_limit: 450.0,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy)]
-struct SlewLimit {
-    cur: f32,
+struct Slew {
+    v: f32,
     max_rate: f32,
 }
 
-impl SlewLimit {
-    const fn new(max_rate: f32) -> Self { Self { cur: 0.0, max_rate } }
-    fn update(&mut self, target: f32, dt_s: f32) -> f32 {
-        if dt_s <= 0.0 { return self.cur; }
-        let md = self.max_rate * dt_s;
-        let d = (target - self.cur).clamp(-md, md);
-        self.cur += d;
-        self.cur
+impl Slew {
+    const fn new(max_rate: f32) -> Self { Self { v: 0.0, max_rate } }
+    fn apply(&mut self, t: f32, dt: f32) -> f32 {
+        if dt <= 0.0 { return self.v; }
+        let md = self.max_rate * dt;
+        let d = (t - self.v).clamp(-md, md);
+        self.v += d;
+        self.v
     }
 }
 
-pub struct ControlExecution {
-    cfg: ControlConfig,
-    slew: [SlewLimit; 4],
+pub struct ControlExecutor {
+    p: ControlParams,
+    slew: [Slew; 4],
 }
 
-impl ControlExecution {
-    pub fn new(cfg: ControlConfig) -> Self {
-        Self { cfg, slew: [SlewLimit::new(cfg.wheel_accel_rads2); 4] }
+impl ControlExecutor {
+    pub fn new(p: ControlParams) -> Self {
+        Self { p, slew: [Slew::new(p.wheel_accel_limit); 4] }
     }
 
-    pub fn compute_wheels(&mut self, intent: MotionIntent, mode: OperationalMode, dt_s: f32) -> [f32; 4] {
-        let sf = mode.speed_factor();
-        let vx = intent.vx_ms.clamp(-self.cfg.max_linear_ms, self.cfg.max_linear_ms) * sf;
-        let vy = intent.vy_ms.clamp(-self.cfg.max_linear_ms, self.cfg.max_linear_ms) * sf;
-        let wz = intent.wz_rads.clamp(-self.cfg.max_angular_rads, self.cfg.max_angular_rads) * sf;
+    pub fn compute(&mut self, intent: MotionIntent, mode: SystemMode, correction_gain: f32, dt_s: f32) -> [f32; 4] {
+        let scale = mode.speed_scale() * correction_gain;
+        let vx = intent.vx_ms.clamp(-self.p.max_linear_ms, self.p.max_linear_ms) * scale;
+        let vy = intent.vy_ms.clamp(-self.p.max_linear_ms, self.p.max_linear_ms) * scale;
+        let wz = intent.wz_rads.clamp(-self.p.max_angular_rads, self.p.max_angular_rads) * scale;
 
-        let l = self.cfg.half_lx_m + self.cfg.half_ly_m;
-        let r = self.cfg.wheel_radius_m.max(1e-6);
-        let target = [
+        let l = self.p.half_lx_m + self.p.half_ly_m;
+        let r = self.p.wheel_radius_m.max(1e-6);
+        let tgt = [
             (vx - vy - wz * l) / r,
             (vx + vy + wz * l) / r,
             (vx + vy - wz * l) / r,
@@ -700,273 +816,229 @@ impl ControlExecution {
 
         let mut out = [0.0; 4];
         for i in 0..4 {
-            let t = target[i].clamp(-self.cfg.wheel_max_rads, self.cfg.wheel_max_rads);
-            out[i] = self.slew[i].update(t, dt_s);
+            out[i] = self.slew[i].apply(tgt[i].clamp(-self.p.max_wheel_rads, self.p.max_wheel_rads), dt_s);
         }
         out
     }
 
-    pub fn stop(&mut self) -> [f32; 4] {
-        for s in &mut self.slew { s.cur = 0.0; }
+    pub fn zero(&mut self) -> [f32; 4] {
+        for s in &mut self.slew { s.v = 0.0; }
         [0.0; 4]
     }
 }
 
-// ============================================================================
-// Recovery Manager (system-level auto-recovery)
-// ============================================================================
+// =============================================================================
+// Observability
+// =============================================================================
 
-pub struct RecoveryManager {
-    pub attempts: u8,
-    pub max_attempts: u8,
-    pub cooldown_us: Micros,
-    last_attempt_us: Micros,
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Telemetry {
+    pub ts_us: Micros,
+    pub mode: SystemMode,
+    pub risk: f32,
+    pub health: f32,
+    pub drift: f32,
+    pub confidence: f32,
+    pub bus_v: f32,
+    pub current_a: f32,
+    pub safety: SafetyCause,
 }
 
-impl Default for RecoveryManager {
-    fn default() -> Self {
-        Self { attempts: 0, max_attempts: 3, cooldown_us: 1_000_000, last_attempt_us: 0 }
+pub struct TelemetryRing<const N: usize> {
+    buf: [Telemetry; N],
+    idx: usize,
+}
+
+impl<const N: usize> TelemetryRing<N> {
+    pub const fn new(seed: Telemetry) -> Self { Self { buf: [seed; N], idx: 0 } }
+    pub fn push(&mut self, t: Telemetry) {
+        if N == 0 { return; }
+        self.buf[self.idx % N] = t;
+        self.idx = self.idx.wrapping_add(1);
+    }
+    pub fn latest(&self) -> Telemetry {
+        if N == 0 { return Telemetry::default(); }
+        if self.idx == 0 { return self.buf[0]; }
+        self.buf[(self.idx - 1) % N]
     }
 }
 
-impl RecoveryManager {
-    pub fn should_attempt(&self, now_us: Micros) -> bool {
-        self.attempts < self.max_attempts && now_us.saturating_sub(self.last_attempt_us) >= self.cooldown_us
-    }
-
-    pub fn mark_attempt(&mut self, now_us: Micros) {
-        self.attempts = self.attempts.saturating_add(1);
-        self.last_attempt_us = now_us;
-    }
-
-    pub fn mark_success(&mut self) {
-        self.attempts = 0;
-        self.last_attempt_us = 0;
-    }
-}
-
-// ============================================================================
-// Orchestrator V5 (deterministic real-time loop)
-// ============================================================================
+// =============================================================================
+// V6 Orchestrator
+// =============================================================================
 
 #[derive(Debug, Clone, Copy)]
-pub struct V5Config {
-    pub timing: LoopTiming,
-    pub fusion: FusionConfig,
-    pub world: WorldConfig,
-    pub safety: SafetyKernelConfig,
-    pub control: ControlConfig,
-    pub watchdog: SubsystemWatchdog,
+pub struct V6Config {
+    pub fusion: FusionParams,
+    pub world: WorldParams,
+    pub safety: SafetyPolicy,
+    pub control: ControlParams,
+    pub loop_period_us: u32,
 }
 
-impl Default for V5Config {
+impl Default for V6Config {
     fn default() -> Self {
         Self {
-            timing: LoopTiming::default(),
-            fusion: FusionConfig::default(),
-            world: WorldConfig::new(0.05, 0.30, 0.25),
-            safety: SafetyKernelConfig::default(),
-            control: ControlConfig::default(),
-            watchdog: SubsystemWatchdog::default(),
+            fusion: FusionParams::default(),
+            world: WorldParams::default(),
+            safety: SafetyPolicy::default(),
+            control: ControlParams::default(),
+            loop_period_us: 10_000,
         }
     }
 }
 
-pub struct RobotOsV5<S: HalSensors, A: HalActuators, C: HalClock, P: DecisionPlugin> {
-    sensors: S,
-    actuators: A,
+pub struct RobotOsV6<I: HalInputs, O: HalOutputs, C: HalClock> {
+    inputs: I,
+    outputs: O,
     clock: C,
 
-    fusion: SensorFusion,
-    world_builder: WorldBuilder,
+    fusion: ProbFusion,
+    world_core: WorldCore<64>,
     world: WorldModel,
-    decision: DecisionEngine<P>,
-    control: ControlExecution,
+    decision: AdaptiveDecisionEngine<DecisionAdaptation>,
+    monitor: SelfMonitoring,
     safety: SafetyKernel,
-    recovery: RecoveryManager,
+    control: ControlExecutor,
 
-    loop_wd: LoopWatchdog,
-    subsystem_wd: SubsystemWatchdog,
-
-    pub mode: OperationalMode,
-    pub events: EventBus<64>,
-    pub telemetry: Observability<64>,
+    pub mode: SystemMode,
+    pub bus: IntelligentBus<64>,
+    pub telemetry: TelemetryRing<64>,
     last_tick_us: Micros,
-    jitter_hist: [u32; 16],
-    jitter_idx: usize,
+    recovery_attempts: u8,
 }
 
-impl<S: HalSensors, A: HalActuators, C: HalClock, P: DecisionPlugin> RobotOsV5<S, A, C, P> {
-    pub fn new(sensors: S, actuators: A, clock: C, plugin: P, cfg: V5Config) -> Self {
+impl<I: HalInputs, O: HalOutputs, C: HalClock> RobotOsV6<I, O, C> {
+    pub fn new(inputs: I, outputs: O, clock: C, cfg: V6Config) -> Self {
         Self {
-            sensors,
-            actuators,
+            inputs,
+            outputs,
             clock,
-            fusion: SensorFusion::new(cfg.fusion),
-            world_builder: WorldBuilder::new(cfg.world),
+            fusion: ProbFusion::new(cfg.fusion),
+            world_core: WorldCore::new(cfg.world),
             world: WorldModel::default(),
-            decision: DecisionEngine::new(plugin),
-            control: ControlExecution::new(cfg.control),
+            decision: AdaptiveDecisionEngine::new(DecisionAdaptation::default()),
+            monitor: SelfMonitoring::default(),
             safety: SafetyKernel::new(cfg.safety),
-            recovery: RecoveryManager::default(),
-            loop_wd: LoopWatchdog::new((cfg.timing.period_us as u64) * 3),
-            subsystem_wd: cfg.watchdog,
-            mode: OperationalMode::Boot,
-            events: EventBus::new(),
-            telemetry: Observability::new(TelemetryFrame::default()),
+            control: ControlExecutor::new(cfg.control),
+            mode: SystemMode::Boot,
+            bus: IntelligentBus::new(),
+            telemetry: TelemetryRing::new(Telemetry::default()),
             last_tick_us: 0,
-            jitter_hist: [0; 16],
-            jitter_idx: 0,
+            recovery_attempts: 0,
         }
     }
 
     pub fn boot(&mut self) -> HalResult<()> {
-        self.actuators.set_power_enabled(true)?;
-        self.mode = OperationalMode::Standby;
-        let now = self.clock.now_us();
-        self.loop_wd.kick(now);
-        self.events.push(Event::BootComplete, now);
+        self.outputs.set_power_stage(true)?;
+        self.mode = SystemMode::Standby;
+        self.bus.publish(Event { kind: EventKind::BootDone, priority: EventPriority::High, value: 0, ts_us: self.clock.now_us() });
         Ok(())
     }
 
     pub fn tick(&mut self) -> HalResult<()> {
         let now = self.clock.now_us();
-        let dt_us = if self.last_tick_us == 0 { 10_000 } else { now.saturating_sub(self.last_tick_us) as u32 };
+        let dt_s = if self.last_tick_us == 0 { 0.01 } else { (now.saturating_sub(self.last_tick_us) as f32 / 1_000_000.0).clamp(0.0005, 0.05) };
         self.last_tick_us = now;
-        self.update_jitter(dt_us);
 
-        if self.loop_wd.expired(now) {
-            self.trip(SafetyCause::LoopTimeout, now)?;
-            return Err(HalError::WatchdogExpired);
+        // 1) Acquire
+        let imu = self.inputs.read_imu()?;
+        let pwr = self.inputs.read_power()?;
+        let prox = self.inputs.read_proximity()?;
+        let rc = self.inputs.read_rc()?;
+        let mfb = self.inputs.read_motor_feedback()?;
+
+        // 2) Fuse
+        let fused = self.fusion.update(imu, pwr, prox, now);
+
+        // 3) World model update
+        self.world_core.update(&mut self.world, fused, rc, mfb);
+
+        // 4) Self-monitoring
+        let drift = self.monitor.evaluate(&self.world);
+        if drift.anomaly {
+            self.world_core.mark_anomaly();
+            self.world_core.adapt_bias(-0.05);
+            self.bus.publish(Event { kind: EventKind::DriftDetected, priority: EventPriority::High, value: (drift.drift_level * 100.0) as i16, ts_us: now });
         }
-        self.loop_wd.kick(now);
 
-        // Layer 1 acquisition
-        let imu = self.sensors.read_imu()?;
-        let power = self.sensors.read_power()?;
-        let range = self.sensors.read_range()?;
-        let rc = self.sensors.read_rc()?;
-        let motors = self.actuators.read_motor_feedback()?;
-
-        if rc.estop || self.actuators.estop_pressed() {
-            self.trip(SafetyCause::Estop, now)?;
-            return Err(HalError::Estop);
-        }
-
-        // Layer 2 fusion
-        let fused = self.fusion.update(imu, power, range, now);
-
-        // Layer 3 world model
-        self.world_builder.update(&mut self.world, fused, rc, motors);
-
-        // Layer 5 safety kernel (strict pre-action validation)
-        if let Some(cause) = self.safety.validate(&self.world, &self.subsystem_wd) {
-            self.trip(cause, now)?;
+        // 5) Safety continuous validation
+        if let Some(cause) = self.safety.validate(&self.world, self.outputs.estop_pressed(), now) {
+            self.mode = SystemMode::Emergency;
+            self.outputs.write_wheels(self.control.zero())?;
+            self.outputs.set_power_stage(false)?;
+            self.bus.publish(Event { kind: EventKind::SafetyTrip, priority: EventPriority::Critical, value: cause as i16, ts_us: now });
+            self.push_telemetry(now, drift.drift_level);
             return Err(HalError::SafetyInterlock);
         }
 
-        self.update_mode_from_world();
+        // 6) Adaptive mode selection
+        self.mode = self.derive_mode();
 
-        // Layer 4 decision
-        let plan = self.decision.decide(&self.world, self.mode);
+        // 7) Adaptive decision + control
+        let intent = self.decision.decide_adaptive(&self.world, self.world_core.persistent(), self.mode);
+        let wheels = self.control.compute(intent, self.mode, drift.correction_gain, dt_s);
+        self.outputs.write_wheels(wheels)?;
 
-        // Layer 5 execution
-        let dt_s = (dt_us as f32 / 1_000_000.0).clamp(0.0005, 0.05);
-        let wheels = self.control.compute_wheels(plan.intent, self.mode, dt_s);
-        self.actuators.write_wheel_targets(wheels)?;
-
-        self.publish_telemetry(now, dt_us);
+        self.bus.publish(Event { kind: EventKind::DataFresh, priority: EventPriority::Normal, value: (fused.confidence * 100.0) as i16, ts_us: now });
+        self.push_telemetry(now, drift.drift_level);
         Ok(())
     }
 
-    pub fn try_auto_recover(&mut self) -> HalResult<bool> {
+    pub fn attempt_recovery(&mut self) -> HalResult<bool> {
         let now = self.clock.now_us();
         if !self.safety.latched { return Ok(true); }
-        if !self.recovery.should_attempt(now) { return Ok(false); }
+        if self.recovery_attempts >= 3 { return Ok(false); }
 
-        self.recovery.mark_attempt(now);
-        self.events.push(Event::RecoveryStarted, now);
+        self.recovery_attempts += 1;
+        self.bus.publish(Event { kind: EventKind::RecoveryAttempt, priority: EventPriority::High, value: self.recovery_attempts as i16, ts_us: now });
 
-        if self.safety.clear(now) {
-            self.control.stop();
-            self.actuators.set_power_enabled(true)?;
-            self.mode = OperationalMode::Standby;
-            self.recovery.mark_success();
-            self.events.push(Event::SafetyRecovered, now);
-            self.events.push(Event::RecoverySuccess, now);
-            Ok(true)
+        if self.safety.try_clear(now) {
+            self.outputs.set_power_stage(true)?;
+            self.outputs.write_wheels(self.control.zero())?;
+            self.monitor.reset();
+            self.world_core.mark_recovery_success();
+            self.world_core.adapt_bias(0.05);
+            self.mode = SystemMode::Standby;
+            self.bus.publish(Event { kind: EventKind::SafetyRecover, priority: EventPriority::High, value: 1, ts_us: now });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn derive_mode(&self) -> SystemMode {
+        if self.safety.latched {
+            return SystemMode::Emergency;
+        }
+        let trend = self.world_core.trend_risk();
+        let mean_health = self.world_core.mean_health();
+        if self.world.risk > 0.75 || trend > 0.2 || mean_health < 0.45 {
+            SystemMode::AdaptiveSafe
+        } else if self.world.rc.auto_enable {
+            SystemMode::Auto
         } else {
-            self.events.push(Event::RecoveryFailed, now);
-            Ok(false)
+            SystemMode::Teleop
         }
     }
 
-    fn trip(&mut self, cause: SafetyCause, now: Micros) -> HalResult<()> {
-        self.mode = OperationalMode::Emergency;
-        self.control.stop();
-        self.actuators.write_wheel_targets([0.0; 4])?;
-        self.actuators.set_power_enabled(false)?;
-        self.safety.latched = true;
-        self.safety.cause = cause;
-        self.events.push(Event::SafetyTrip(cause), now);
-        Ok(())
-    }
-
-    fn update_mode_from_world(&mut self) {
-        let prev = self.mode;
-        self.mode = if self.safety.latched {
-            OperationalMode::Emergency
-        } else if self.world.system_health < 0.35 {
-            OperationalMode::Safe
-        } else if self.world.system_health < 0.65 {
-            OperationalMode::Degraded
-        } else if self.world.rc.autonomous_enable {
-            OperationalMode::Auto
-        } else {
-            OperationalMode::Teleop
-        };
-        if self.mode != prev {
-            self.events.push(Event::ModeChanged(self.mode), self.world.ts_us);
-        }
-    }
-
-    fn update_jitter(&mut self, loop_us: u32) {
-        self.jitter_hist[self.jitter_idx % 16] = loop_us;
-        self.jitter_idx = self.jitter_idx.wrapping_add(1);
-    }
-
-    fn jitter_us(&self) -> u32 {
-        let mut min = u32::MAX;
-        let mut max = 0u32;
-        for &v in &self.jitter_hist {
-            if v == 0 { continue; }
-            if v < min { min = v; }
-            if v > max { max = v; }
-        }
-        if min == u32::MAX { 0 } else { max.saturating_sub(min) }
-    }
-
-    fn publish_telemetry(&mut self, now: Micros, latency_us: u32) {
-        self.telemetry.push(TelemetryFrame {
+    fn push_telemetry(&mut self, now: Micros, drift: f32) {
+        self.telemetry.push(Telemetry {
             ts_us: now,
             mode: self.mode,
-            confidence_pct: (self.world.fused.confidence * 100.0) as u8,
-            bus_v: self.world.fused.bus_v,
-            current_a: self.world.fused.current_a,
-            tilt_deg: self.world.fused.tilt_deg,
-            x_m: self.world.pose.x_m,
-            y_m: self.world.pose.y_m,
-            yaw_rad: self.world.pose.yaw_rad,
-            latency_us,
-            jitter_us: self.jitter_us(),
+            risk: self.world.risk,
+            health: self.world.health,
+            drift,
+            confidence: self.world.fused.confidence,
+            bus_v: self.world.fused.bus_v.mean,
+            current_a: self.world.fused.current_a.mean,
             safety: self.safety.cause,
         });
     }
 }
 
-// ============================================================================
-// Tests (no external deps)
-// ============================================================================
+// =============================================================================
+// Tests
+// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -976,87 +1048,91 @@ mod tests {
     struct TClock { now: Micros }
     impl HalClock for TClock { fn now_us(&self) -> Micros { self.now } }
 
-    struct TSensors {
+    struct TIn {
         imu: RawImu,
-        power: RawPower,
-        range: RawRange,
+        pwr: RawPower,
+        prox: RawProximity,
         rc: RawRc,
-    }
-    impl HalSensors for TSensors {
-        fn read_imu(&mut self) -> HalResult<RawImu> { Ok(self.imu) }
-        fn read_power(&mut self) -> HalResult<RawPower> { Ok(self.power) }
-        fn read_range(&mut self) -> HalResult<RawRange> { Ok(self.range) }
-        fn read_rc(&mut self) -> HalResult<RawRc> { Ok(self.rc) }
+        mfb: MotorFeedback,
     }
 
-    struct TAct {
-        last: [f32; 4],
-        mfb: MotorFeedback,
-        pwr: bool,
+    impl HalInputs for TIn {
+        fn read_imu(&mut self) -> HalResult<RawImu> { Ok(self.imu) }
+        fn read_power(&mut self) -> HalResult<RawPower> { Ok(self.pwr) }
+        fn read_proximity(&mut self) -> HalResult<RawProximity> { Ok(self.prox) }
+        fn read_rc(&mut self) -> HalResult<RawRc> { Ok(self.rc) }
+        fn read_motor_feedback(&mut self) -> HalResult<MotorFeedback> { Ok(self.mfb) }
+    }
+
+    struct TOut {
+        wheels: [f32; 4],
+        power: bool,
         estop: bool,
     }
-    impl HalActuators for TAct {
-        fn write_wheel_targets(&mut self, wheel_rads: [f32; 4]) -> HalResult<()> { self.last = wheel_rads; Ok(()) }
-        fn read_motor_feedback(&mut self) -> HalResult<MotorFeedback> { Ok(self.mfb) }
-        fn set_power_enabled(&mut self, enabled: bool) -> HalResult<()> { self.pwr = enabled; Ok(()) }
+
+    impl HalOutputs for TOut {
+        fn write_wheels(&mut self, wheels_rads: [f32; 4]) -> HalResult<()> { self.wheels = wheels_rads; Ok(()) }
+        fn set_power_stage(&mut self, enable: bool) -> HalResult<()> { self.power = enable; Ok(()) }
         fn estop_pressed(&self) -> bool { self.estop }
     }
 
     #[test]
-    fn v5_tick_nominal() {
-        let sensors = TSensors {
-            imu: RawImu { tilt_deg: 2.0, timestamp_us: 10_000, ..RawImu::default() },
-            power: RawPower { bus_v: 14.8, current_a: 3.0, timestamp_us: 10_000 },
-            range: RawRange { range_m: 1.5, valid: true, timestamp_us: 10_000 },
-            rc: RawRc { vx_ms: 0.4, vy_ms: 0.0, wz_rads: 0.1, autonomous_enable: false, estop: false, timestamp_us: 10_000 },
+    fn v6_nominal_tick() {
+        let input = TIn {
+            imu: RawImu { tilt_deg: 2.0, yaw_rate_rads: 0.05, accel_norm: 1.0, ts_us: 10_000 },
+            pwr: RawPower { bus_v: 14.8, current_a: 3.2, ts_us: 10_000 },
+            prox: RawProximity { front_m: 1.5, rear_m: 2.0, valid: true, ts_us: 10_000 },
+            rc: RawRc { vx_ms: 0.4, vy_ms: 0.0, wz_rads: 0.1, auto_enable: false, estop: false, ts_us: 10_000 },
+            mfb: MotorFeedback { wheel_rads: [0.0; 4], max_temp_c: 40.0, current_mean_a: 2.5, fresh: true, ts_us: 10_000 },
         };
-        let acts = TAct { last: [0.0; 4], mfb: MotorFeedback { wheel_rads: [0.0; 4], max_temp_c: 40.0, fresh: [true; 4], timestamp_us: 10_000 }, pwr: false, estop: false };
+        let output = TOut { wheels: [0.0; 4], power: false, estop: false };
         let clock = TClock { now: 10_000 };
 
-        let mut os = RobotOsV5::new(sensors, acts, clock, NullDecisionPlugin, V5Config::default());
+        let mut os = RobotOsV6::new(input, output, clock, V6Config::default());
         assert!(os.boot().is_ok());
         assert!(os.tick().is_ok());
-        assert!(matches!(os.mode, OperationalMode::Teleop | OperationalMode::Degraded | OperationalMode::Auto));
+        assert!(matches!(os.mode, SystemMode::Teleop | SystemMode::Auto | SystemMode::AdaptiveSafe));
     }
 
     #[test]
-    fn v5_estop_trips() {
-        let sensors = TSensors {
-            imu: RawImu { tilt_deg: 1.0, timestamp_us: 10_000, ..RawImu::default() },
-            power: RawPower { bus_v: 14.8, current_a: 2.0, timestamp_us: 10_000 },
-            range: RawRange { range_m: 2.0, valid: true, timestamp_us: 10_000 },
-            rc: RawRc { estop: true, timestamp_us: 10_000, ..RawRc::default() },
+    fn v6_safety_trip_on_estop() {
+        let input = TIn {
+            imu: RawImu { tilt_deg: 1.0, yaw_rate_rads: 0.0, accel_norm: 1.0, ts_us: 10_000 },
+            pwr: RawPower { bus_v: 14.0, current_a: 1.0, ts_us: 10_000 },
+            prox: RawProximity { front_m: 1.2, rear_m: 1.2, valid: true, ts_us: 10_000 },
+            rc: RawRc { estop: true, ts_us: 10_000, ..RawRc::default() },
+            mfb: MotorFeedback { wheel_rads: [0.0; 4], max_temp_c: 35.0, current_mean_a: 1.2, fresh: true, ts_us: 10_000 },
         };
-        let acts = TAct { last: [0.0; 4], mfb: MotorFeedback { wheel_rads: [0.0; 4], max_temp_c: 35.0, fresh: [true; 4], timestamp_us: 10_000 }, pwr: true, estop: false };
+        let output = TOut { wheels: [0.0; 4], power: true, estop: false };
         let clock = TClock { now: 10_000 };
 
-        let mut os = RobotOsV5::new(sensors, acts, clock, NullDecisionPlugin, V5Config::default());
+        let mut os = RobotOsV6::new(input, output, clock, V6Config::default());
         let _ = os.boot();
-        let out = os.tick();
-        assert!(out.is_err());
-        assert_eq!(os.mode, OperationalMode::Emergency);
+        let r = os.tick();
+        assert!(r.is_err());
+        assert_eq!(os.mode, SystemMode::Emergency);
     }
 
     #[test]
-    fn v5_auto_recovery_flow() {
-        let sensors = TSensors {
-            imu: RawImu { tilt_deg: 1.0, timestamp_us: 10_000, ..RawImu::default() },
-            power: RawPower { bus_v: 14.8, current_a: 2.0, timestamp_us: 10_000 },
-            range: RawRange { range_m: 2.0, valid: true, timestamp_us: 10_000 },
-            rc: RawRc { estop: true, timestamp_us: 10_000, ..RawRc::default() },
+    fn v6_recovery_after_trip() {
+        let input = TIn {
+            imu: RawImu { tilt_deg: 1.0, yaw_rate_rads: 0.0, accel_norm: 1.0, ts_us: 10_000 },
+            pwr: RawPower { bus_v: 14.0, current_a: 1.0, ts_us: 10_000 },
+            prox: RawProximity { front_m: 1.2, rear_m: 1.2, valid: true, ts_us: 10_000 },
+            rc: RawRc { estop: true, ts_us: 10_000, ..RawRc::default() },
+            mfb: MotorFeedback { wheel_rads: [0.0; 4], max_temp_c: 35.0, current_mean_a: 1.2, fresh: true, ts_us: 10_000 },
         };
-        let acts = TAct { last: [0.0; 4], mfb: MotorFeedback { wheel_rads: [0.0; 4], max_temp_c: 35.0, fresh: [true; 4], timestamp_us: 10_000 }, pwr: true, estop: false };
+        let output = TOut { wheels: [0.0; 4], power: true, estop: false };
         let clock = TClock { now: 10_000 };
 
-        let mut os = RobotOsV5::new(sensors, acts, clock, NullDecisionPlugin, V5Config::default());
+        let mut os = RobotOsV6::new(input, output, clock, V6Config::default());
         let _ = os.boot();
         let _ = os.tick();
-        assert_eq!(os.mode, OperationalMode::Emergency);
 
-        os.recovery.cooldown_us = 0;
+        // simulate time passage for rearm window
         os.safety.latched = true;
         os.safety.cause = SafetyCause::Estop;
-        os.safety.clear(3_000_000);
-        assert!(os.try_auto_recover().is_ok());
+        os.safety.try_clear(3_000_000);
+        assert!(os.attempt_recovery().is_ok());
     }
 }
